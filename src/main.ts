@@ -6,6 +6,7 @@ import {
   requestUrl,
   TFolder,
   TFile,
+  WorkspaceLeaf,
   normalizePath,
 } from "obsidian";
 import { TypstView } from "./typstView";
@@ -38,6 +39,10 @@ export default class TypstForObsidian extends Plugin {
   wasmPath: string;
   pluginPath: string;
   packagePath: string;
+  // The single shared live-preview pane and the source pane that drives it.
+  // Opening another .typ reuses these instead of spawning new panes.
+  previewLeaf: WorkspaceLeaf | null = null;
+  sourceLeaf: WorkspaceLeaf | null = null;
   private isWorkerReady: boolean = false;
   private workerReady: Promise<void> | null = null;
   private workerReadyResolve: (() => void) | null = null;

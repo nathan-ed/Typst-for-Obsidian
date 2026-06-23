@@ -95,6 +95,13 @@ export class TypstView extends TextFileView {
     this.stateManager.clear();
     this.compilationManager.destroy();
 
+    if (this.plugin.previewLeaf === this.leaf) {
+      this.plugin.previewLeaf = null;
+    }
+    if (this.plugin.sourceLeaf === this.leaf) {
+      this.plugin.sourceLeaf = null;
+    }
+
     if (this.pairedView) {
       this.pairedView.clearPairedView();
       this.pairedView = null;
@@ -289,31 +296,84 @@ export class TypstView extends TextFileView {
       new Notice("No file to preview");
       return;
     }
+    await this.ensureSharedPreview();
+  }
 
-    if (this.pairedView) {
-      this.app.workspace.setActiveLeaf(this.pairedView.leaf, { focus: true });
-      return;
+  // Is `leaf` a still-open Typst pane?
+  private isLeafAlive(leaf: WorkspaceLeaf | null): boolean {
+    return (
+      !!leaf &&
+      leaf.view instanceof TypstView &&
+      this.app.workspace.getLeavesOfType("typst-view").includes(leaf)
+    );
+  }
+
+  // Is `leaf` a still-open preview pane other than this view's own?
+  private isSharedPreviewValid(leaf: WorkspaceLeaf | null): boolean {
+    return this.isLeafAlive(leaf) && leaf !== this.leaf;
+  }
+
+  // Bind this source view to the single shared preview pane, reusing an
+  // existing one if present (so opening more .typ files never stacks panes).
+  // The new file is loaded into that pane and recompiled.
+  public async ensureSharedPreview(): Promise<void> {
+    if (!this.file) return;
+
+    // This view is now the source that drives the shared preview.
+    this.plugin.sourceLeaf = this.leaf;
+
+    const shared = this.plugin.previewLeaf;
+    let previewLeaf: WorkspaceLeaf;
+
+    if (this.isSharedPreviewValid(shared)) {
+      previewLeaf = shared!;
+      // Detach whatever source was previously driving this preview.
+      const prevPreview = previewLeaf.view as TypstView;
+      const oldSource = prevPreview.pairedView;
+      if (oldSource && oldSource !== this) {
+        oldSource.pairedView = null;
+        oldSource.setLivePreviewActive(false);
+      }
+    } else if (this.pairedView && this.isSharedPreviewValid(this.pairedView.leaf)) {
+      // Already paired and the pane is alive: just focus it.
+      previewLeaf = this.pairedView.leaf;
+    } else {
+      previewLeaf = this.app.workspace.getLeaf("split");
+      this.plugin.previewLeaf = previewLeaf;
     }
 
-    const newLeaf = this.app.workspace.getLeaf("split");
-    await newLeaf.openFile(this.file);
-
-    const newView = newLeaf.view;
-    if (newView instanceof TypstView) {
-      this.pairedView = newView;
-      newView.pairedView = this;
-
-      this.setLivePreviewActive(true);
-      newView.setLivePreviewActive(true);
-
-      if (newView.getCurrentMode() === "source") {
-        await newView.toggleMode();
-      }
-
-      if (this.getCurrentMode() === "reading") {
-        await this.toggleMode();
+    // Load this file into the preview pane (suppress its own auto-split).
+    const previewFile = (previewLeaf.view as TypstView).file;
+    if (previewFile?.path !== this.file.path) {
+      TypstView._suppressAutoSplit = true;
+      try {
+        await previewLeaf.openFile(this.file, { active: false });
+      } finally {
+        TypstView._suppressAutoSplit = false;
       }
     }
+
+    const previewView = previewLeaf.view;
+    if (!(previewView instanceof TypstView)) return;
+
+    this.pairedView = previewView;
+    previewView.pairedView = this;
+    this.setLivePreviewActive(true);
+    previewView.setLivePreviewActive(true);
+
+    if (previewView.getCurrentMode() === "source") {
+      await previewView.toggleMode();
+    } else {
+      await previewView.recompileIfInReadingMode();
+    }
+
+    if (this.getCurrentMode() === "reading") {
+      await this.toggleMode();
+    }
+
+    // Keep focus on the source pane so the next file the user opens lands here
+    // (and updates this preview) instead of replacing the preview pane.
+    this.app.workspace.setActiveLeaf(this.leaf, { focus: true });
   }
 
   public setLivePreviewActive(active: boolean): void {
@@ -549,21 +609,51 @@ export class TypstView extends TextFileView {
       await this.loadReadingMode(data);
     }
 
-    if (this.pendingSplitMode && data.trim().length > 0) {
-      const mode = this.pendingSplitMode;
-      this.pendingSplitMode = null;
+    const mode = this.pendingSplitMode;
+    this.pendingSplitMode = null;
+
+    // If the user opened a file directly in the preview pane, send it to the
+    // source pane instead and let that pane drive this preview.
+    if (
+      !TypstView._suppressAutoSplit &&
+      this.file &&
+      this.plugin.previewLeaf === this.leaf &&
+      this.plugin.sourceLeaf !== this.leaf &&
+      this.isLeafAlive(this.plugin.sourceLeaf)
+    ) {
+      const sourceLeaf = this.plugin.sourceLeaf!;
+      const file = this.file;
       TypstView._suppressAutoSplit = true;
       try {
-        if (mode === "split-live-preview") {
-          await this.openSplitPreview();
-        } else if (mode === "split-pdf") {
-          await this.exportAndOpenPdf();
-        }
+        await sourceLeaf.openFile(file, { active: true });
       } finally {
         TypstView._suppressAutoSplit = false;
       }
-    } else {
-      this.pendingSplitMode = null;
+      const sourceView = sourceLeaf.view;
+      if (sourceView instanceof TypstView) {
+        await sourceView.ensureSharedPreview();
+      }
+      return;
+    }
+
+    // Don't auto-split while we're being opened *as* the preview pane.
+    if (
+      !TypstView._suppressAutoSplit &&
+      this.currentMode === "source" &&
+      data.trim().length > 0
+    ) {
+      const sharedExists = this.isSharedPreviewValid(this.plugin.previewLeaf);
+      if (mode === "split-live-preview" || sharedExists) {
+        // Reuse the single shared preview pane (creates it once if needed).
+        await this.ensureSharedPreview();
+      } else if (mode === "split-pdf") {
+        TypstView._suppressAutoSplit = true;
+        try {
+          await this.exportAndOpenPdf();
+        } finally {
+          TypstView._suppressAutoSplit = false;
+        }
+      }
     }
   }
 
